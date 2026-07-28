@@ -5,8 +5,7 @@ from dotenv import load_dotenv
 
 from mt5_utils import connect_mt5, shutdown_mt5
 from risk_manager import RiskManager
-from strategy_scalp import run_scalp_strategy
-from news_straddle import run_news_straddle
+from strategy_smc import run_smc_strategy
 from trade_manager import manage_open_trades
 
 load_dotenv()
@@ -15,47 +14,42 @@ ACCOUNT = os.getenv("MT5_ACCOUNT")
 PASSWORD = os.getenv("MT5_PASSWORD")
 SERVER = os.getenv("MT5_SERVER")
 
-risk_manager = RiskManager(daily_trade_limit=2)
+risk_manager = RiskManager(daily_trade_limit=2, risk_usd=900.0, reward_usd=1800.0)
 
-def scalp_job():
-    print("Scanning M1 chart for Scalp setups...")
+def smc_job():
+    print("Scanning market for Institutional SMC Setups (4H/1H/5M)...")
     state = risk_manager.evaluate_trading_state()
     
     if state["day_locked"]:
-        print("Day is locked (Max trades hit, or Win/Loss achieved). Skipping trade.")
+        print(f"Day is locked: {state['reason']}. Skipping trade.")
         return
         
-    run_scalp_strategy()
-
-def news_job(symbol="EURUSD"):
-    print(f"Running News Straddle for {symbol}!")
-    run_news_straddle(symbol, risk_percent=1.0)
+    run_smc_strategy()
 
 def main():
-    print("Starting Extreme Scalping & Active Trade Manager...")
+    print("=========================================================")
+    print("Starting Institutional SMC Order Block & S&D Scalper...")
+    print("Risk Per Trade: $900 | Reward Per Trade: $1,800 (1:2 R:R)")
+    print("Max Daily Trades: 2 (1 Win = Day Done)")
+    print("=========================================================")
     
     if not connect_mt5(ACCOUNT, PASSWORD, SERVER):
         return
         
-    # --- SCHEDULE SCALP SCANNER ---
-    # Scanning every 10 seconds for lightning fast M1 entries
-    schedule.every(10).seconds.do(scalp_job)
+    # Schedule SMC scanner every 15 seconds for rapid setup detection
+    schedule.every(15).seconds.do(smc_job)
     
-    # --- WEEKLY NEWS SCHEDULE ---
-    schedule.every().monday.at("19:29").do(news_job, symbol="XAUUSD")
-    schedule.every().wednesday.at("23:29").do(news_job, symbol="EURUSD")
-    
-    print("Bot is running. Scalp scanner active. News schedule loaded.")
+    print("Bot is active and listening for 100% rule-based sniper setups.")
     
     try:
         while True:
-            # 1. Run scheduled jobs (like the scanner or news)
+            # 1. Run scheduled strategy scans
             schedule.run_pending()
             
-            # 2. Actively manage open trades EVERY SECOND
+            # 2. Actively manage open trades (Move SL to Breakeven at +1R)
             manage_open_trades()
             
-            # Sleep exactly 1 second so the active manager stays real-time
+            # Sleep 1 second for smooth execution
             time.sleep(1)
             
     except KeyboardInterrupt:

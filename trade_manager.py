@@ -1,15 +1,15 @@
 import MetaTrader5 as mt5
-import time
+
+MAGIC_NUMBER = 123456
 
 def manage_open_trades():
     """
-    Scans all open positions matching our magic number.
-    If price reaches 1:2 RR:
-      - Close 50% volume.
-      - Move Stop Loss to 1:1.
-    (Take profit is already set to 1:3 at entry).
+    Monitors all open positions:
+    - When price reaches +1R ($900 unrealized profit), move Stop Loss to Breakeven (entry_price).
+    - Never touch Take Profit (leaves it strictly at 1:2 R:R = $1,800).
+    - Never interfere otherwise.
     """
-    positions = mt5.positions_get(magic=123456)
+    positions = mt5.positions_get(magic=MAGIC_NUMBER)
     if positions is None or len(positions) == 0:
         return
 
@@ -19,89 +19,60 @@ def manage_open_trades():
         if symbol_info is None:
             continue
             
-        point = symbol_info.point
         tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            continue
+
+        entry_price = pos.price_open
+        sl_price = pos.sl
         
-        # Calculate Risk and Levels
+        if sl_price == 0:
+            continue  # Safety check
+
+        # BUY POSITION
         if pos.type == mt5.ORDER_TYPE_BUY:
-            risk = pos.price_open - pos.sl
-            if risk <= 0: continue # Something is wrong, skip
-            
-            level_1_1 = pos.price_open + risk
-            level_1_2 = pos.price_open + (2 * risk)
-            
-            # Check if we hit 1:2 AND we haven't moved our SL to profit yet
-            if tick.bid >= level_1_2 and pos.sl < pos.price_open:
-                print(f"[{symbol}] HIT 1:2 TARGET! Taking partials and moving SL...")
-                
-                # 1. Close 50% Volume
-                half_vol = round(pos.volume / 2.0 / symbol_info.volume_step) * symbol_info.volume_step
-                if half_vol >= symbol_info.volume_min:
-                    close_req = {
-                        "action": mt5.TRADE_ACTION_DEAL,
-                        "symbol": pos.symbol,
-                        "volume": half_vol,
-                        "type": mt5.ORDER_TYPE_SELL,
-                        "position": pos.ticket,
-                        "price": tick.bid,
-                        "deviation": 20,
-                        "magic": 123456,
-                        "comment": "Partial 1:2 Close",
-                        "type_time": mt5.ORDER_TIME_GTC,
-                        "type_filling": mt5.ORDER_FILLING_IOC,
-                    }
-                    res_close = mt5.order_send(close_req)
-                    if res_close.retcode != mt5.TRADE_RETCODE_DONE:
-                        print(f"Failed to partial close: {res_close.retcode}")
-                
-                # 2. Modify SL to 1:1
+            initial_risk = entry_price - sl_price
+            if initial_risk <= 0:
+                continue
+
+            target_1r = entry_price + initial_risk  # +1R level
+
+            # If current price reached +1R AND Stop Loss is still below entry price
+            if tick.bid >= target_1r and sl_price < entry_price:
+                print(f"[{symbol}] +1R Target Reached! Moving Stop Loss to Breakeven ({entry_price})...")
                 sl_req = {
                     "action": mt5.TRADE_ACTION_SLTP,
-                    "symbol": pos.symbol,
+                    "symbol": symbol,
                     "position": pos.ticket,
-                    "sl": level_1_1,
-                    "tp": pos.tp # Keep existing 1:3 TP
+                    "sl": float(entry_price),  # Breakeven
+                    "tp": float(pos.tp)         # Retain strict 1:2 TP
                 }
-                res_sl = mt5.order_send(sl_req)
-                if res_sl.retcode != mt5.TRADE_RETCODE_DONE:
-                    print(f"Failed to modify SL: {res_sl.retcode}")
-                    
+                res = mt5.order_send(sl_req)
+                if res.retcode == mt5.TRADE_RETCODE_DONE:
+                    print(f"[{symbol}] Stop Loss moved to Breakeven successfully!")
+                else:
+                    print(f"[{symbol}] Failed to move SL to Breakeven: {res.retcode}")
+
+        # SELL POSITION
         elif pos.type == mt5.ORDER_TYPE_SELL:
-            risk = pos.sl - pos.price_open
-            if risk <= 0: continue
-            
-            level_1_1 = pos.price_open - risk
-            level_1_2 = pos.price_open - (2 * risk)
-            
-            if tick.ask <= level_1_2 and pos.sl > pos.price_open:
-                print(f"[{symbol}] HIT 1:2 TARGET! Taking partials and moving SL...")
-                
-                half_vol = round(pos.volume / 2.0 / symbol_info.volume_step) * symbol_info.volume_step
-                if half_vol >= symbol_info.volume_min:
-                    close_req = {
-                        "action": mt5.TRADE_ACTION_DEAL,
-                        "symbol": pos.symbol,
-                        "volume": half_vol,
-                        "type": mt5.ORDER_TYPE_BUY,
-                        "position": pos.ticket,
-                        "price": tick.ask,
-                        "deviation": 20,
-                        "magic": 123456,
-                        "comment": "Partial 1:2 Close",
-                        "type_time": mt5.ORDER_TIME_GTC,
-                        "type_filling": mt5.ORDER_FILLING_IOC,
-                    }
-                    res_close = mt5.order_send(close_req)
-                    if res_close.retcode != mt5.TRADE_RETCODE_DONE:
-                        print(f"Failed to partial close: {res_close.retcode}")
-                
+            initial_risk = sl_price - entry_price
+            if initial_risk <= 0:
+                continue
+
+            target_1r = entry_price - initial_risk  # +1R level
+
+            # If current price reached +1R AND Stop Loss is still above entry price
+            if tick.ask <= target_1r and sl_price > entry_price:
+                print(f"[{symbol}] +1R Target Reached! Moving Stop Loss to Breakeven ({entry_price})...")
                 sl_req = {
                     "action": mt5.TRADE_ACTION_SLTP,
-                    "symbol": pos.symbol,
+                    "symbol": symbol,
                     "position": pos.ticket,
-                    "sl": level_1_1,
-                    "tp": pos.tp 
+                    "sl": float(entry_price),  # Breakeven
+                    "tp": float(pos.tp)         # Retain strict 1:2 TP
                 }
-                res_sl = mt5.order_send(sl_req)
-                if res_sl.retcode != mt5.TRADE_RETCODE_DONE:
-                    print(f"Failed to modify SL: {res_sl.retcode}")
+                res = mt5.order_send(sl_req)
+                if res.retcode == mt5.TRADE_RETCODE_DONE:
+                    print(f"[{symbol}] Stop Loss moved to Breakeven successfully!")
+                else:
+                    print(f"[{symbol}] Failed to move SL to Breakeven: {res.retcode}")
