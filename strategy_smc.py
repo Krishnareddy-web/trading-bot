@@ -15,12 +15,12 @@ def calculate_rsi(prices, period=14):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
-def analyze_4h_trend(symbol):
+def analyze_htf_trend(symbol):
     """
-    Determines 4H market structure trend.
+    Analyzes Higher Timeframe (1H & 15M) market structure to establish directional bias.
     Returns: 'BULLISH', 'BEARISH', or 'NEUTRAL'
     """
-    df = get_historical_data(symbol, mt5.TIMEFRAME_H4, 60)
+    df = get_historical_data(symbol, mt5.TIMEFRAME_H1, 60)
     if df is None or len(df) < 20:
         return 'NEUTRAL'
 
@@ -45,16 +45,11 @@ def analyze_4h_trend(symbol):
         ema50 = df['close'].ewm(span=50).mean().iloc[-1]
         return 'BULLISH' if df['close'].iloc[-1] > ema50 else 'BEARISH'
 
-def find_multi_tf_fresh_zones(symbol):
+def find_htf_zones(symbol):
     """
-    Identifies fresh, unmitigated Order Blocks & Supply/Demand zones
-    across 15M, 1H, and 4H timeframes.
+    Identifies 15M & 1H Institutional Order Blocks & Supply/Demand zones.
     """
-    timeframes = [
-        (mt5.TIMEFRAME_H4, "4H"),
-        (mt5.TIMEFRAME_H1, "1H"),
-        (mt5.TIMEFRAME_M15, "15M")
-    ]
+    timeframes = [(mt5.TIMEFRAME_H1, "1H"), (mt5.TIMEFRAME_M15, "15M")]
     bullish_zones = []
     bearish_zones = []
 
@@ -92,75 +87,78 @@ def find_multi_tf_fresh_zones(symbol):
 
     return bullish_zones, bearish_zones
 
-def check_1m_sniper_confirmation(symbol, zone_type, zone):
+def check_1m_refined_ob_confirmation(symbol, zone_type, htf_zone):
     """
-    Evaluates 1M High-Win-Rate (70%+) Sniper Confirmation Checklist:
-    1. Price inside/touching 15M+ zone
-    2. 1M Liquidity Sweep (sweeps recent 1M swing high/low)
-    3. 1M CHOCH / BOS (1M candle close breaks structure)
-    4. 40%+ Wick Rejection / Engulfing Candle Close
-    5. RSI Momentum Confirmation
+    Evaluates 1M Refined Order Block Rules:
+    1. Price touches 15M/1H HTF Zone
+    2. 1M Change of Character (CHoCH) - market structure break
+    3. Identifies the Refined 1M Order Block (last opposite candle starting the CHoCH)
+    4. Calculates entry at 1M OB edge / midpoint with tight SL below extreme
     """
     df = get_historical_data(symbol, mt5.TIMEFRAME_M1, 60)
     if df is None or len(df) < 25:
-        return False, 0.0
+        return False, 0.0, 0.0, 0.0
 
     current_tick = mt5.symbol_info_tick(symbol)
     if current_tick is None:
-        return False, 0.0
+        return False, 0.0, 0.0, 0.0
 
     current_price = current_tick.ask if zone_type == 'BULLISH' else current_tick.bid
 
-    # 1. Price Must Be Visiting Zone
+    # 1. Price Must Be Touching HTF Zone (15M / 1H)
     if zone_type == 'BULLISH':
-        if not (zone['low'] <= current_price <= zone['high'] + (current_price * 0.0015)):
-            return False, 0.0
+        if not (htf_zone['low'] <= current_price <= htf_zone['high'] + (current_price * 0.0015)):
+            return False, 0.0, 0.0, 0.0
     else:
-        if not (zone['low'] - (current_price * 0.0015) <= current_price <= zone['high']):
-            return False, 0.0
+        if not (htf_zone['low'] - (current_price * 0.0015) <= current_price <= htf_zone['high']):
+            return False, 0.0, 0.0, 0.0
 
-    # 2. 1M Liquidity Sweep Check (last 15 candles)
+    # 2. Check 1M Change of Character (CHoCH)
     recent = df.iloc[-15:-2]
-    prev_low = recent['low'].min()
-    prev_high = recent['high'].max()
-
     confirmed_candle = df.iloc[-2]  # Completed 1M candle
 
-    # Calculate RSI on 1M
-    rsi_series = calculate_rsi(df['close'], 14)
-    current_rsi = rsi_series.iloc[-2]
-
     if zone_type == 'BULLISH':
-        liquidity_swept = confirmed_candle['low'] <= prev_low
-        choch = confirmed_candle['close'] > df['high'].iloc[-3]
-        lower_wick = min(confirmed_candle['open'], confirmed_candle['close']) - confirmed_candle['low']
-        candle_range = confirmed_candle['high'] - confirmed_candle['low']
-        is_rejection = (confirmed_candle['close'] > confirmed_candle['open']) and (candle_range > 0) and (lower_wick / candle_range >= 0.40)
-        rsi_valid = current_rsi < 50
+        recent_high = recent['high'].max()
+        choch_occurred = confirmed_candle['close'] > recent_high or confirmed_candle['close'] > df['high'].iloc[-3]
 
-        if liquidity_swept and choch and is_rejection and rsi_valid:
-            sl = confirmed_candle['low'] - (mt5.symbol_info(symbol).point * 20)  # 2 pips buffer
-            return True, sl
+        if choch_occurred:
+            # 3. Identify Refined 1M Order Block (last bearish candle before the 1M impulse)
+            for k in range(len(df) - 2, len(df) - 10, -1):
+                if df['close'].iloc[k] < df['open'].iloc[k]:  # Last bearish candle
+                    ob_1m_low = df['low'].iloc[k]
+                    ob_1m_high = df['high'].iloc[k]
+                    ob_1m_midpoint = (ob_1m_low + ob_1m_high) / 2.0
+
+                    # 4. Entry at 1M OB Edge / Midpoint, SL 2 pips below 1M OB Low
+                    point = mt5.symbol_info(symbol).point
+                    sl = ob_1m_low - (point * 20)  # 2 pips buffer
+                    entry_price = ob_1m_high       # Edge of 1M OB
+                    return True, entry_price, sl, ob_1m_midpoint
 
     elif zone_type == 'BEARISH':
-        liquidity_swept = confirmed_candle['high'] >= prev_high
-        choch = confirmed_candle['close'] < df['low'].iloc[-3]
-        upper_wick = confirmed_candle['high'] - max(confirmed_candle['open'], confirmed_candle['close'])
-        candle_range = confirmed_candle['high'] - confirmed_candle['low']
-        is_rejection = (confirmed_candle['close'] < confirmed_candle['open']) and (candle_range > 0) and (upper_wick / candle_range >= 0.40)
-        rsi_valid = current_rsi > 50
+        recent_low = recent['low'].min()
+        choch_occurred = confirmed_candle['close'] < recent_low or confirmed_candle['close'] < df['low'].iloc[-3]
 
-        if liquidity_swept and choch and is_rejection and rsi_valid:
-            sl = confirmed_candle['high'] + (mt5.symbol_info(symbol).point * 20)  # 2 pips buffer
-            return True, sl
+        if choch_occurred:
+            # Last bullish candle before the 1M bearish impulse
+            for k in range(len(df) - 2, len(df) - 10, -1):
+                if df['close'].iloc[k] > df['open'].iloc[k]:  # Last bullish candle
+                    ob_1m_low = df['low'].iloc[k]
+                    ob_1m_high = df['high'].iloc[k]
+                    ob_1m_midpoint = (ob_1m_low + ob_1m_high) / 2.0
 
-    return False, 0.0
+                    point = mt5.symbol_info(symbol).point
+                    sl = ob_1m_high + (point * 20)  # 2 pips buffer
+                    entry_price = ob_1m_low        # Edge of 1M OB
+                    return True, entry_price, sl, ob_1m_midpoint
+
+    return False, 0.0, 0.0, 0.0
 
 def run_smc_strategy():
     """
-    Executes the 1-Minute Multi-Timeframe (15M+) Sniper SMC Strategy across symbols.
+    Executes the 1-Minute Refined Order Block SMC Strategy across symbols.
     """
-    print(f"Scanning symbols for Multi-TF (15M+) 1M High-Win-Rate Sniper Setups: {SYMBOLS}")
+    print(f"Scanning symbols for 1M Refined Order Block Setups: {SYMBOLS}")
 
     for symbol in SYMBOLS:
         if len(get_open_positions(MAGIC_NUMBER)) > 0:
@@ -171,35 +169,36 @@ def run_smc_strategy():
         if symbol_info is None or not symbol_info.visible:
             mt5.symbol_select(symbol, True)
 
-        # Step 1: Identify 4H Trend
-        trend_4h = analyze_4h_trend(symbol)
+        # Step 1: HTF Directional Bias
+        htf_bias = analyze_htf_trend(symbol)
 
-        if trend_4h == 'NEUTRAL':
+        if htf_bias == 'NEUTRAL':
             continue
 
-        # Step 2: Find Multi-Timeframe (15M, 1H, 4H) Fresh Order Blocks & Supply/Demand Zones
-        bull_zones, bear_zones = find_multi_tf_fresh_zones(symbol)
-        active_zones = bull_zones if trend_4h == 'BULLISH' else bear_zones
-        print(f"[{symbol}] 4H: {trend_4h} | Multi-TF (15M+) Fresh Zones: {len(active_zones)}")
+        # Step 2: Find 15M & 1H HTF Order Blocks
+        bull_zones, bear_zones = find_htf_zones(symbol)
+        active_zones = bull_zones if htf_bias == 'BULLISH' else bear_zones
+        print(f"[{symbol}] Bias: {htf_bias} | 15M/1H HTF Zones: {len(active_zones)}")
 
         if len(active_zones) == 0:
-            print(f"[{symbol}] 1M Sniper Scan: Waiting for new 15M/1H/4H Order Block / S&D Zone to form...")
+            print(f"[{symbol}] 1M Refined OB Scan: Waiting for price to touch 15M/1H HTF Zone...")
             continue
 
-        # Step 3 & 4: 1M Confirmation Checklist
-        if trend_4h == 'BULLISH' and len(bull_zones) > 0:
+        # Step 3 & 4: 1M CHoCH & Refined 1M Order Block Execution
+        if htf_bias == 'BULLISH' and len(bull_zones) > 0:
             for zone in bull_zones[-3:]:
                 tf_label = zone['tf']
-                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside {tf_label} Demand Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
-                confirmed, sl = check_1m_sniper_confirmation(symbol, 'BULLISH', zone)
+                print(f"[{symbol}] Price in {tf_label} Demand Zone [{zone['low']:.5f} - {zone['high']:.5f}]. Checking 1M CHoCH & Refined OB...")
+                confirmed, entry_price, sl, midpoint = check_1m_refined_ob_confirmation(symbol, 'BULLISH', zone)
                 if confirmed:
-                    entry = mt5.symbol_info_tick(symbol).ask
+                    current_ask = mt5.symbol_info_tick(symbol).ask
+                    entry = current_ask
                     risk_distance = entry - sl
                     tp = entry + (2.0 * risk_distance)  # Strict 1:2 R:R ($1,800 profit)
 
                     lots = calculate_position_size_by_fixed_risk(symbol, sl, entry, RISK_USD)
 
-                    print(f"🎯 [{symbol}] 1M BULLISH SNIPER ENTRY ({tf_label} Zone)! Buy @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
+                    print(f"🎯 [{symbol}] 1M REFINED OB SNIPER ENTRY! Buy @ {entry:.5f}, SL: {sl:.5f}, TP: {tp:.5f}, Lots: {lots}")
 
                     request = {
                         "action": mt5.TRADE_ACTION_DEAL,
@@ -211,30 +210,31 @@ def run_smc_strategy():
                         "tp": float(tp),
                         "deviation": 20,
                         "magic": MAGIC_NUMBER,
-                        "comment": f"1M SMC Sniper Buy ({tf_label})",
+                        "comment": f"1M Refined OB ({tf_label})",
                         "type_time": mt5.ORDER_TIME_GTC,
                         "type_filling": mt5.ORDER_FILLING_IOC,
                     }
                     res = mt5.order_send(request)
                     if res.retcode == mt5.TRADE_RETCODE_DONE:
-                        print(f"✅ 1M Sniper Order Placed Successfully! Ticket: {res.order}")
+                        print(f"✅ 1M Refined OB Order Placed Successfully! Ticket: {res.order}")
                     else:
                         print(f"❌ Order Failed: {res.retcode}")
                     break
 
-        elif trend_4h == 'BEARISH' and len(bear_zones) > 0:
+        elif htf_bias == 'BEARISH' and len(bear_zones) > 0:
             for zone in bear_zones[-3:]:
                 tf_label = zone['tf']
-                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside {tf_label} Supply Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
-                confirmed, sl = check_1m_sniper_confirmation(symbol, 'BEARISH', zone)
+                print(f"[{symbol}] Price in {tf_label} Supply Zone [{zone['low']:.5f} - {zone['high']:.5f}]. Checking 1M CHoCH & Refined OB...")
+                confirmed, entry_price, sl, midpoint = check_1m_refined_ob_confirmation(symbol, 'BEARISH', zone)
                 if confirmed:
-                    entry = mt5.symbol_info_tick(symbol).bid
+                    current_bid = mt5.symbol_info_tick(symbol).bid
+                    entry = current_bid
                     risk_distance = sl - entry
                     tp = entry - (2.0 * risk_distance)  # Strict 1:2 R:R ($1,800 profit)
 
                     lots = calculate_position_size_by_fixed_risk(symbol, sl, entry, RISK_USD)
 
-                    print(f"🎯 [{symbol}] 1M BEARISH SNIPER ENTRY ({tf_label} Zone)! Sell @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
+                    print(f"🎯 [{symbol}] 1M REFINED OB SNIPER ENTRY! Sell @ {entry:.5f}, SL: {sl:.5f}, TP: {tp:.5f}, Lots: {lots}")
 
                     request = {
                         "action": mt5.TRADE_ACTION_DEAL,
@@ -246,13 +246,13 @@ def run_smc_strategy():
                         "tp": float(tp),
                         "deviation": 20,
                         "magic": MAGIC_NUMBER,
-                        "comment": f"1M SMC Sniper Sell ({tf_label})",
+                        "comment": f"1M Refined OB ({tf_label})",
                         "type_time": mt5.ORDER_TIME_GTC,
                         "type_filling": mt5.ORDER_FILLING_IOC,
                     }
                     res = mt5.order_send(request)
                     if res.retcode == mt5.TRADE_RETCODE_DONE:
-                        print(f"✅ 1M Sniper Order Placed Successfully! Ticket: {res.order}")
+                        print(f"✅ 1M Refined OB Order Placed Successfully! Ticket: {res.order}")
                     else:
                         print(f"❌ Order Failed: {res.retcode}")
                     break
