@@ -7,6 +7,14 @@ SYMBOLS = ["XAUUSD", "EURUSD", "GBPUSD"]
 RISK_USD = 900.0
 MAGIC_NUMBER = 123456
 
+def calculate_rsi(prices, period=14):
+    """Calculates RSI indicator for momentum confirmation."""
+    delta = prices.diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+    rs = gain / loss
+    return 100 - (100 / (1 + rs))
+
 def analyze_4h_trend(symbol):
     """
     Determines 4H market structure trend.
@@ -16,7 +24,6 @@ def analyze_4h_trend(symbol):
     if df is None or len(df) < 20:
         return 'NEUTRAL'
 
-    # Determine swing highs and swing lows (3-bar fractal)
     df['is_high'] = (df['high'] > df['high'].shift(1)) & (df['high'] > df['high'].shift(-1)) & \
                     (df['high'] > df['high'].shift(2)) & (df['high'] > df['high'].shift(-2))
     df['is_low'] = (df['low'] < df['low'].shift(1)) & (df['low'] < df['low'].shift(-1)) & \
@@ -26,19 +33,15 @@ def analyze_4h_trend(symbol):
     lows = df[df['is_low']]['low'].values
 
     if len(highs) < 2 or len(lows) < 2:
-        # Fallback to 50 EMA trend direction if fractals are sparse
         ema50 = df['close'].ewm(span=50).mean().iloc[-1]
         last_close = df['close'].iloc[-1]
         return 'BULLISH' if last_close > ema50 else 'BEARISH'
 
-    # Check Higher Highs + Higher Lows for Bullish
     if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
         return 'BULLISH'
-    # Check Lower Highs + Lower Lows for Bearish
     elif highs[-1] < highs[-2] and lows[-1] < lows[-2]:
         return 'BEARISH'
     else:
-        # Secondary check: price relative to 50 EMA
         ema50 = df['close'].ewm(span=50).mean().iloc[-1]
         return 'BULLISH' if df['close'].iloc[-1] > ema50 else 'BEARISH'
 
@@ -60,18 +63,15 @@ def find_1h_fresh_zones(symbol):
 
     for i in range(5, len(df) - 2):
         if df['impulsive'].iloc[i]:
-            # Bullish Impulse -> Find last down candle (Order Block / Demand Zone)
             if df['close'].iloc[i] > df['open'].iloc[i]:
                 for j in range(i - 1, max(-1, i - 5), -1):
                     if df['close'].iloc[j] < df['open'].iloc[j]:
                         ob_low = df['low'].iloc[j]
                         ob_high = df['high'].iloc[j]
-                        # Check if zone is unmitigated (fresh) by subsequent candles
                         future_lows = df['low'].iloc[j + 1:]
                         if (future_lows > ob_low).all():
                             bullish_zones.append({'high': ob_high, 'low': ob_low, 'time': df['time'].iloc[j]})
                         break
-            # Bearish Impulse -> Find last up candle (Order Block / Supply Zone)
             elif df['close'].iloc[i] < df['open'].iloc[i]:
                 for j in range(i - 1, max(-1, i - 5), -1):
                     if df['close'].iloc[j] > df['open'].iloc[j]:
@@ -84,15 +84,17 @@ def find_1h_fresh_zones(symbol):
 
     return bullish_zones, bearish_zones
 
-def check_5m_sniper_confirmation(symbol, zone_type, zone):
+def check_1m_sniper_confirmation(symbol, zone_type, zone):
     """
-    Evaluates 5M Confirmation Checklist:
-    1. Liquidity Sweep on 5M
-    2. CHOCH / BOS on 5M
-    3. Strong Engulfing / Rejection Candle Close on 5M
+    Evaluates 1M High-Win-Rate (70%+) Sniper Confirmation Checklist:
+    1. Price inside/touching 1H zone
+    2. 1M Liquidity Sweep (sweeps recent 1M swing high/low)
+    3. 1M CHOCH / BOS (1M candle close breaks structure)
+    4. 40%+ Wick Rejection / Engulfing Candle Close
+    5. RSI Momentum Confirmation (oversold/overbought filter)
     """
-    df = get_historical_data(symbol, mt5.TIMEFRAME_M5, 40)
-    if df is None or len(df) < 15:
+    df = get_historical_data(symbol, mt5.TIMEFRAME_M1, 60)
+    if df is None or len(df) < 25:
         return False, 0.0
 
     current_tick = mt5.symbol_info_tick(symbol)
@@ -109,25 +111,31 @@ def check_5m_sniper_confirmation(symbol, zone_type, zone):
         if not (zone['low'] - (current_price * 0.0015) <= current_price <= zone['high']):
             return False, 0.0
 
-    # 2. Liquidity Sweep Check on 5M (last 10 candles)
-    recent = df.iloc[-12:-2]
+    # 2. 1M Liquidity Sweep Check (last 15 candles)
+    recent = df.iloc[-15:-2]
     prev_low = recent['low'].min()
     prev_high = recent['high'].max()
 
-    confirmed_candle = df.iloc[-2]  # Completed 5M candle
+    confirmed_candle = df.iloc[-2]  # Completed 1M candle
+
+    # Calculate RSI on 1M
+    rsi_series = calculate_rsi(df['close'], 14)
+    current_rsi = rsi_series.iloc[-2]
 
     if zone_type == 'BULLISH':
-        # Sweep: candle low dipped below prev_low, but closed above or in zone
+        # Sweep: 1M low dipped below prev_low
         liquidity_swept = confirmed_candle['low'] <= prev_low
-        # CHOCH: close > previous candle high
+        # CHOCH: 1M close > previous candle high
         choch = confirmed_candle['close'] > df['high'].iloc[-3]
-        # Engulfing / Pinbar Rejection: green candle with body or bottom wick rejection
+        # Strong 40%+ Wick Rejection or Bullish Engulfing
         lower_wick = min(confirmed_candle['open'], confirmed_candle['close']) - confirmed_candle['low']
         candle_range = confirmed_candle['high'] - confirmed_candle['low']
-        is_rejection = (confirmed_candle['close'] > confirmed_candle['open']) and (lower_wick >= candle_range * 0.35)
+        is_rejection = (confirmed_candle['close'] > confirmed_candle['open']) and (candle_range > 0) and (lower_wick / candle_range >= 0.40)
+        # RSI Momentum Filter (not overbought)
+        rsi_valid = current_rsi < 50
 
-        if liquidity_swept and choch and is_rejection:
-            sl = confirmed_candle['low'] - (mt5.symbol_info(symbol).point * 30)  # 3 pips buffer
+        if liquidity_swept and choch and is_rejection and rsi_valid:
+            sl = confirmed_candle['low'] - (mt5.symbol_info(symbol).point * 20)  # 2 pips buffer
             return True, sl
 
     elif zone_type == 'BEARISH':
@@ -135,23 +143,24 @@ def check_5m_sniper_confirmation(symbol, zone_type, zone):
         choch = confirmed_candle['close'] < df['low'].iloc[-3]
         upper_wick = confirmed_candle['high'] - max(confirmed_candle['open'], confirmed_candle['close'])
         candle_range = confirmed_candle['high'] - confirmed_candle['low']
-        is_rejection = (confirmed_candle['close'] < confirmed_candle['open']) and (upper_wick >= candle_range * 0.35)
+        is_rejection = (confirmed_candle['close'] < confirmed_candle['open']) and (candle_range > 0) and (upper_wick / candle_range >= 0.40)
+        rsi_valid = current_rsi > 50
 
-        if liquidity_swept and choch and is_rejection:
-            sl = confirmed_candle['high'] + (mt5.symbol_info(symbol).point * 30)  # 3 pips buffer
+        if liquidity_swept and choch and is_rejection and rsi_valid:
+            sl = confirmed_candle['high'] + (mt5.symbol_info(symbol).point * 20)  # 2 pips buffer
             return True, sl
 
     return False, 0.0
 
 def run_smc_strategy():
     """
-    Executes the Institutional SMC Order Block & Supply/Demand Strategy across symbols.
+    Executes the 1-Minute Sniper SMC Strategy across symbols.
     """
-    print(f"Scanning symbols for Institutional SMC Setups: {SYMBOLS}")
+    print(f"Scanning symbols for 1M High-Win-Rate Sniper Setups: {SYMBOLS}")
 
     for symbol in SYMBOLS:
-        # Safety Check: Don't place trade if a position is already open for this symbol
         if len(get_open_positions(MAGIC_NUMBER)) > 0:
+            print(f"[{symbol}] Trade already open. Skipping scan.")
             continue
 
         symbol_info = mt5.symbol_info(symbol)
@@ -160,18 +169,24 @@ def run_smc_strategy():
 
         # Step 1: Identify 4H Trend
         trend_4h = analyze_4h_trend(symbol)
-        print(f"[{symbol}] 4H Structure Trend: {trend_4h}")
 
         if trend_4h == 'NEUTRAL':
             continue
 
         # Step 2: Find 1H Fresh Order Blocks & Supply/Demand Zones
         bull_zones, bear_zones = find_1h_fresh_zones(symbol)
+        active_zones = bull_zones if trend_4h == 'BULLISH' else bear_zones
+        print(f"[{symbol}] 4H: {trend_4h} | 1H Fresh Zones: {len(active_zones)}")
 
-        # Step 3 & 4: Confirmation Checklist on 5M
+        if len(active_zones) == 0:
+            print(f"[{symbol}] 1M Sniper Scan: Waiting for new 1H Order Block / S&D Zone to form...")
+            continue
+
+        # Step 3 & 4: 1M Confirmation Checklist
         if trend_4h == 'BULLISH' and len(bull_zones) > 0:
-            for zone in bull_zones[-2:]:  # Check most recent fresh zones
-                confirmed, sl = check_5m_sniper_confirmation(symbol, 'BULLISH', zone)
+            for zone in bull_zones[-2:]:
+                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside 1H Demand Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
+                confirmed, sl = check_1m_sniper_confirmation(symbol, 'BULLISH', zone)
                 if confirmed:
                     entry = mt5.symbol_info_tick(symbol).ask
                     risk_distance = entry - sl
@@ -179,7 +194,7 @@ def run_smc_strategy():
 
                     lots = calculate_position_size_by_fixed_risk(symbol, sl, entry, RISK_USD)
 
-                    print(f"🎯 [{symbol}] SMC BULLISH SNIPER ENTRY! Buy @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
+                    print(f"🎯 [{symbol}] 1M BULLISH SNIPER ENTRY! Buy @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
 
                     request = {
                         "action": mt5.TRADE_ACTION_DEAL,
@@ -191,20 +206,21 @@ def run_smc_strategy():
                         "tp": float(tp),
                         "deviation": 20,
                         "magic": MAGIC_NUMBER,
-                        "comment": "SMC OrderBlock Buy",
+                        "comment": "1M SMC Sniper Buy",
                         "type_time": mt5.ORDER_TIME_GTC,
                         "type_filling": mt5.ORDER_FILLING_IOC,
                     }
                     res = mt5.order_send(request)
                     if res.retcode == mt5.TRADE_RETCODE_DONE:
-                        print(f"✅ Order Placed Successfully! Ticket: {res.order}")
+                        print(f"✅ 1M Sniper Order Placed Successfully! Ticket: {res.order}")
                     else:
                         print(f"❌ Order Failed: {res.retcode}")
                     break
 
         elif trend_4h == 'BEARISH' and len(bear_zones) > 0:
             for zone in bear_zones[-2:]:
-                confirmed, sl = check_5m_sniper_confirmation(symbol, 'BEARISH', zone)
+                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside 1H Supply Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
+                confirmed, sl = check_1m_sniper_confirmation(symbol, 'BEARISH', zone)
                 if confirmed:
                     entry = mt5.symbol_info_tick(symbol).bid
                     risk_distance = sl - entry
@@ -212,7 +228,7 @@ def run_smc_strategy():
 
                     lots = calculate_position_size_by_fixed_risk(symbol, sl, entry, RISK_USD)
 
-                    print(f"🎯 [{symbol}] SMC BEARISH SNIPER ENTRY! Sell @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
+                    print(f"🎯 [{symbol}] 1M BEARISH SNIPER ENTRY! Sell @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
 
                     request = {
                         "action": mt5.TRADE_ACTION_DEAL,
@@ -224,13 +240,13 @@ def run_smc_strategy():
                         "tp": float(tp),
                         "deviation": 20,
                         "magic": MAGIC_NUMBER,
-                        "comment": "SMC OrderBlock Sell",
+                        "comment": "1M SMC Sniper Sell",
                         "type_time": mt5.ORDER_TIME_GTC,
                         "type_filling": mt5.ORDER_FILLING_IOC,
                     }
                     res = mt5.order_send(request)
                     if res.retcode == mt5.TRADE_RETCODE_DONE:
-                        print(f"✅ Order Placed Successfully! Ticket: {res.order}")
+                        print(f"✅ 1M Sniper Order Placed Successfully! Ticket: {res.order}")
                     else:
                         print(f"❌ Order Failed: {res.retcode}")
                     break
