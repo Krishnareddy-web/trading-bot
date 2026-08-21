@@ -36,8 +36,8 @@ def main():
     if not connect_mt5(ACCOUNT, PASSWORD, SERVER):
         return
         
-    # Schedule SMC scanner every 15 seconds for rapid setup detection
-    schedule.every(15).seconds.do(smc_job)
+    # Schedule SMC scanner every 1 second for ultra-fast 1M sniper execution
+    schedule.every(1).seconds.do(smc_job)
     
     print("Bot is active and listening for 100% rule-based sniper setups.")
     
