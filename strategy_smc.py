@@ -45,53 +45,61 @@ def analyze_4h_trend(symbol):
         ema50 = df['close'].ewm(span=50).mean().iloc[-1]
         return 'BULLISH' if df['close'].iloc[-1] > ema50 else 'BEARISH'
 
-def find_1h_fresh_zones(symbol):
+def find_multi_tf_fresh_zones(symbol):
     """
-    Identifies 1H Order Blocks & Supply/Demand zones.
-    Returns list of unmitigated bullish and bearish zones.
+    Identifies fresh, unmitigated Order Blocks & Supply/Demand zones
+    across 15M, 1H, and 4H timeframes.
     """
-    df = get_historical_data(symbol, mt5.TIMEFRAME_H1, 100)
-    if df is None or len(df) < 30:
-        return [], []
-
-    df['body'] = abs(df['close'] - df['open'])
-    df['atr'] = (df['high'] - df['low']).rolling(14).mean()
-    df['impulsive'] = df['body'] > (df['atr'] * 1.3)
-
+    timeframes = [
+        (mt5.TIMEFRAME_H4, "4H"),
+        (mt5.TIMEFRAME_H1, "1H"),
+        (mt5.TIMEFRAME_M15, "15M")
+    ]
     bullish_zones = []
     bearish_zones = []
 
-    for i in range(5, len(df) - 2):
-        if df['impulsive'].iloc[i]:
-            if df['close'].iloc[i] > df['open'].iloc[i]:
-                for j in range(i - 1, max(-1, i - 5), -1):
-                    if df['close'].iloc[j] < df['open'].iloc[j]:
-                        ob_low = df['low'].iloc[j]
-                        ob_high = df['high'].iloc[j]
-                        future_lows = df['low'].iloc[j + 1:]
-                        if (future_lows > ob_low).all():
-                            bullish_zones.append({'high': ob_high, 'low': ob_low, 'time': df['time'].iloc[j]})
-                        break
-            elif df['close'].iloc[i] < df['open'].iloc[i]:
-                for j in range(i - 1, max(-1, i - 5), -1):
-                    if df['close'].iloc[j] > df['open'].iloc[j]:
-                        ob_low = df['low'].iloc[j]
-                        ob_high = df['high'].iloc[j]
-                        future_highs = df['high'].iloc[j + 1:]
-                        if (future_highs < ob_high).all():
-                            bearish_zones.append({'high': ob_high, 'low': ob_low, 'time': df['time'].iloc[j]})
-                        break
+    for tf_const, tf_name in timeframes:
+        df = get_historical_data(symbol, tf_const, 100)
+        if df is None or len(df) < 30:
+            continue
+
+        df['body'] = abs(df['close'] - df['open'])
+        df['atr'] = (df['high'] - df['low']).rolling(14).mean()
+        df['impulsive'] = df['body'] > (df['atr'] * 1.3)
+
+        for i in range(5, len(df) - 2):
+            if df['impulsive'].iloc[i]:
+                # Bullish Impulse -> Order Block / Demand Zone
+                if df['close'].iloc[i] > df['open'].iloc[i]:
+                    for j in range(i - 1, max(-1, i - 5), -1):
+                        if df['close'].iloc[j] < df['open'].iloc[j]:
+                            ob_low = df['low'].iloc[j]
+                            ob_high = df['high'].iloc[j]
+                            future_lows = df['low'].iloc[j + 1:]
+                            if (future_lows > ob_low).all():
+                                bullish_zones.append({'high': ob_high, 'low': ob_low, 'tf': tf_name, 'time': df['time'].iloc[j]})
+                            break
+                # Bearish Impulse -> Order Block / Supply Zone
+                elif df['close'].iloc[i] < df['open'].iloc[i]:
+                    for j in range(i - 1, max(-1, i - 5), -1):
+                        if df['close'].iloc[j] > df['open'].iloc[j]:
+                            ob_low = df['low'].iloc[j]
+                            ob_high = df['high'].iloc[j]
+                            future_highs = df['high'].iloc[j + 1:]
+                            if (future_highs < ob_high).all():
+                                bearish_zones.append({'high': ob_high, 'low': ob_low, 'tf': tf_name, 'time': df['time'].iloc[j]})
+                            break
 
     return bullish_zones, bearish_zones
 
 def check_1m_sniper_confirmation(symbol, zone_type, zone):
     """
     Evaluates 1M High-Win-Rate (70%+) Sniper Confirmation Checklist:
-    1. Price inside/touching 1H zone
+    1. Price inside/touching 15M+ zone
     2. 1M Liquidity Sweep (sweeps recent 1M swing high/low)
     3. 1M CHOCH / BOS (1M candle close breaks structure)
     4. 40%+ Wick Rejection / Engulfing Candle Close
-    5. RSI Momentum Confirmation (oversold/overbought filter)
+    5. RSI Momentum Confirmation
     """
     df = get_historical_data(symbol, mt5.TIMEFRAME_M1, 60)
     if df is None or len(df) < 25:
@@ -123,15 +131,11 @@ def check_1m_sniper_confirmation(symbol, zone_type, zone):
     current_rsi = rsi_series.iloc[-2]
 
     if zone_type == 'BULLISH':
-        # Sweep: 1M low dipped below prev_low
         liquidity_swept = confirmed_candle['low'] <= prev_low
-        # CHOCH: 1M close > previous candle high
         choch = confirmed_candle['close'] > df['high'].iloc[-3]
-        # Strong 40%+ Wick Rejection or Bullish Engulfing
         lower_wick = min(confirmed_candle['open'], confirmed_candle['close']) - confirmed_candle['low']
         candle_range = confirmed_candle['high'] - confirmed_candle['low']
         is_rejection = (confirmed_candle['close'] > confirmed_candle['open']) and (candle_range > 0) and (lower_wick / candle_range >= 0.40)
-        # RSI Momentum Filter (not overbought)
         rsi_valid = current_rsi < 50
 
         if liquidity_swept and choch and is_rejection and rsi_valid:
@@ -154,9 +158,9 @@ def check_1m_sniper_confirmation(symbol, zone_type, zone):
 
 def run_smc_strategy():
     """
-    Executes the 1-Minute Sniper SMC Strategy across symbols.
+    Executes the 1-Minute Multi-Timeframe (15M+) Sniper SMC Strategy across symbols.
     """
-    print(f"Scanning symbols for 1M High-Win-Rate Sniper Setups: {SYMBOLS}")
+    print(f"Scanning symbols for Multi-TF (15M+) 1M High-Win-Rate Sniper Setups: {SYMBOLS}")
 
     for symbol in SYMBOLS:
         if len(get_open_positions(MAGIC_NUMBER)) > 0:
@@ -173,19 +177,20 @@ def run_smc_strategy():
         if trend_4h == 'NEUTRAL':
             continue
 
-        # Step 2: Find 1H Fresh Order Blocks & Supply/Demand Zones
-        bull_zones, bear_zones = find_1h_fresh_zones(symbol)
+        # Step 2: Find Multi-Timeframe (15M, 1H, 4H) Fresh Order Blocks & Supply/Demand Zones
+        bull_zones, bear_zones = find_multi_tf_fresh_zones(symbol)
         active_zones = bull_zones if trend_4h == 'BULLISH' else bear_zones
-        print(f"[{symbol}] 4H: {trend_4h} | 1H Fresh Zones: {len(active_zones)}")
+        print(f"[{symbol}] 4H: {trend_4h} | Multi-TF (15M+) Fresh Zones: {len(active_zones)}")
 
         if len(active_zones) == 0:
-            print(f"[{symbol}] 1M Sniper Scan: Waiting for new 1H Order Block / S&D Zone to form...")
+            print(f"[{symbol}] 1M Sniper Scan: Waiting for new 15M/1H/4H Order Block / S&D Zone to form...")
             continue
 
         # Step 3 & 4: 1M Confirmation Checklist
         if trend_4h == 'BULLISH' and len(bull_zones) > 0:
-            for zone in bull_zones[-2:]:
-                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside 1H Demand Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
+            for zone in bull_zones[-3:]:
+                tf_label = zone['tf']
+                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside {tf_label} Demand Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
                 confirmed, sl = check_1m_sniper_confirmation(symbol, 'BULLISH', zone)
                 if confirmed:
                     entry = mt5.symbol_info_tick(symbol).ask
@@ -194,7 +199,7 @@ def run_smc_strategy():
 
                     lots = calculate_position_size_by_fixed_risk(symbol, sl, entry, RISK_USD)
 
-                    print(f"🎯 [{symbol}] 1M BULLISH SNIPER ENTRY! Buy @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
+                    print(f"🎯 [{symbol}] 1M BULLISH SNIPER ENTRY ({tf_label} Zone)! Buy @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
 
                     request = {
                         "action": mt5.TRADE_ACTION_DEAL,
@@ -206,7 +211,7 @@ def run_smc_strategy():
                         "tp": float(tp),
                         "deviation": 20,
                         "magic": MAGIC_NUMBER,
-                        "comment": "1M SMC Sniper Buy",
+                        "comment": f"1M SMC Sniper Buy ({tf_label})",
                         "type_time": mt5.ORDER_TIME_GTC,
                         "type_filling": mt5.ORDER_FILLING_IOC,
                     }
@@ -218,8 +223,9 @@ def run_smc_strategy():
                     break
 
         elif trend_4h == 'BEARISH' and len(bear_zones) > 0:
-            for zone in bear_zones[-2:]:
-                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside 1H Supply Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
+            for zone in bear_zones[-3:]:
+                tf_label = zone['tf']
+                print(f"[{symbol}] Checking 1M Liquidity Sweep & CHOCH inside {tf_label} Supply Zone [{zone['low']:.5f} - {zone['high']:.5f}]...")
                 confirmed, sl = check_1m_sniper_confirmation(symbol, 'BEARISH', zone)
                 if confirmed:
                     entry = mt5.symbol_info_tick(symbol).bid
@@ -228,7 +234,7 @@ def run_smc_strategy():
 
                     lots = calculate_position_size_by_fixed_risk(symbol, sl, entry, RISK_USD)
 
-                    print(f"🎯 [{symbol}] 1M BEARISH SNIPER ENTRY! Sell @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
+                    print(f"🎯 [{symbol}] 1M BEARISH SNIPER ENTRY ({tf_label} Zone)! Sell @ {entry}, SL: {sl}, TP: {tp}, Lots: {lots}")
 
                     request = {
                         "action": mt5.TRADE_ACTION_DEAL,
@@ -240,7 +246,7 @@ def run_smc_strategy():
                         "tp": float(tp),
                         "deviation": 20,
                         "magic": MAGIC_NUMBER,
-                        "comment": "1M SMC Sniper Sell",
+                        "comment": f"1M SMC Sniper Sell ({tf_label})",
                         "type_time": mt5.ORDER_TIME_GTC,
                         "type_filling": mt5.ORDER_FILLING_IOC,
                     }
